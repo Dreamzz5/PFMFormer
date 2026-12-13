@@ -6,9 +6,9 @@ import numpy as np
 import pandas as pd
 import torch
 
-from revision_data import load_revision_data
+from training.data import load_revision_data
 
-ROOT = Path(os.environ.get("MOBILEPLUS_ROOT", Path(__file__).resolve().parent))
+ROOT = Path(os.environ.get("MOBILEPLUS_ROOT", Path(__file__).resolve().parents[1]))
 
 
 def seed_everything(seed):

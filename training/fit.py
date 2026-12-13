@@ -8,17 +8,38 @@ import numpy as np
 import torch
 from torch import nn
 
-from periodic_pfm import PeriodPFM, aligned
-from pfmformer import PFMFormer
+from models.network import PeriodPFM, aligned
+from models.pfmformer import PFMFormer
 
-D = Path(__file__).resolve().parent
+D = Path(__file__).resolve().parents[1]
 ROOT = Path(os.getenv("MOBILEPLUS_ROOT", str(D)))
-seed = int(sys.argv[1])
-variant = sys.argv[2]
-mode = sys.argv[3]
-if mode not in ("fit", "evaluate") or variant not in ("shift", "ema", "balanced"):
-    raise ValueError("Invalid mode or variant. See README.md")
-out = D / "outputs" / f"{variant}-{seed}"
+city, seed, branch, mode = sys.argv[1:5]
+seed = int(seed)
+if mode not in ("fit", "evaluate") or branch not in (
+    "shift",
+    "noshift",
+    "base",
+    "dec",
+    "mem",
+    "aux01",
+    "aux1",
+    "unfiltered",
+    "shift_0.1",
+    "shift_0.25",
+    "shift_0.5",
+    "dec_0.1",
+    "dec_0.25",
+    "dec_0.5",
+):
+    raise ValueError("Invalid mode or branch. See README.md")
+C = 2 if city == "shanghai" else 3
+N = {"milan": 182, "trento": 95, "shanghai": 320}[city]
+variant = "shift"
+arch = branch.split("_")[0]
+offset = 6222 - round(6222 * float(branch.split("_")[1])) if "_" in branch else 0
+aux = {"aux01": 0.1, "aux1": 1.0}.get(arch, 0.0)
+active = arch not in ["base", "dec"]
+out = D / "outputs" / f"{city}-{branch}-{seed}"
 out.mkdir(parents=True, exist_ok=True)
 torch.set_num_threads(2)
 torch.manual_seed(seed)
@@ -27,12 +48,12 @@ data = []
 for i, name in enumerate(
     ["train", "val", "test"] if mode == "evaluate" else ["train", "val"]
 ):
-    z = np.load(ROOT / "datasets/core/trento" / f"{name}.npz")
+    z = np.load(ROOT / "datasets/core" / city / f"{name}.npz")
     data.append(
         [torch.tensor(z[k], device="cuda", dtype=torch.float32) for k in ("x", "y")]
     )
-timeline = torch.cat([x[:, 0, :, :3] for x, y in data] + [data[-1][0][-1, 1:, :, :3]])
-raw = data[0][0][:6222, :, :, :3]
+timeline = torch.cat([x[:, 0, :, :C] for x, y in data] + [data[-1][0][-1, 1:, :, :C]])
+raw = data[0][0][offset:6222, :, :, :C]
 mean = raw.double().mean((0, 1, 2)).float()
 sd = raw.double().std((0, 1, 2), correction=0).float()
 timeline = (timeline - mean) / sd
@@ -40,20 +61,26 @@ for i, (x, y) in enumerate(data):
     n = [6222, 1324, 1337][i]
     origin = torch.arange(n, device="cuda") + [12, 6245, 7580][i]
     x = x[:n]
-    x[..., :3] = (x[..., :3] - mean) / sd
+    x[..., :C] = (x[..., :C] - mean) / sd
     assert torch.allclose(
-        x[..., :3], timeline[origin[:, None] + torch.arange(-12, 0, device="cuda")]
+        x[..., :C], timeline[origin[:, None] + torch.arange(-12, 0, device="cuda")]
     )
     data[i] = [x, y[:n], origin]
 assert (data[0][2][-1] + 12 <= 6245) and (data[1][2][-1] + 12 <= 7580)
+if offset:
+    data[0] = [z[offset:] for z in data[0]]
+assert (sd > 0).all()
 # Store a seed-specific uniform sample of training pairs. Retrieval masks all future entries.
 memory = PFMFormer(
-    num_nodes=95, causal_memory=True, track_memory_time=True, query_chunk_size=4096
+    num_nodes=N,
+    causal_memory=arch != "unfiltered",
+    track_memory_time=True,
+    query_chunk_size=4096,
 ).cuda()
 with torch.no_grad():
     x, y, t = data[0]
-    ix = torch.randperm(len(x) * 285, device="cuda")[:16384]
-    row, node, ch = ix // 285, (ix % 285) // 3, ix % 3
+    ix = torch.randperm(len(x) * (N * C), device="cuda")[:16384]
+    row, node, ch = ix // (N * C), (ix % (N * C)) // C, ix % C
     history = x[row, :, node, ch]
     future = (y[row, :, node, ch] - mean[ch, None]) / sd[ch, None]
     m, s, _ = memory.history_statistics(history)
@@ -70,22 +97,28 @@ with torch.no_grad():
     for i, (x, y, t) in enumerate(data):
         if (i == 2) != (mode == "evaluate"):
             continue
+        if not active:
+            data[i].extend([None, None])
+            continue
         ret = []
         avail = []
         for j in range(0, len(x), 64):
-            h = x[j : j + 64, :, :, :3].permute(0, 2, 3, 1).reshape(-1, 12)
-            r = memory.retrieve(h, t[j : j + 64].repeat_interleave(285))
-            ret.append(r.reshape(-1, 95, 3, 12).transpose(2, 3))
-            avail.append(memory.last_retrieval_available.reshape(-1, 95, 3))
+            h = x[j : j + 64, :, :, :C].permute(0, 2, 3, 1).reshape(-1, 12)
+            r = memory.retrieve(h, t[j : j + 64].repeat_interleave((N * C)))
+            ret.append(r.reshape(-1, N, C, 12).transpose(2, 3))
+            avail.append(memory.last_retrieval_available.reshape(-1, N, C))
         data[i].extend([torch.cat(ret), torch.cat(avail)])
-    assert memory.retrieval_audit["violations"] == 0
+    if arch != "unfiltered" or mode == "evaluate":
+        assert memory.retrieval_audit["violations"] == 0
     (out / f"audit-{mode}.json").write_text(json.dumps(memory.retrieval_audit))
 del memory
 torch.manual_seed(seed)
 torch.set_float32_matmul_precision("high")
 net = PeriodPFM(
-    data[0][0][..., :3].std((0, 1), correction=0), -mean / sd, variant
+    data[0][0][..., :C].std((0, 1), correction=0), -mean / sd, variant
 ).cuda()
+net.path = arch if arch in ["base", "dec", "mem"] else "shift"
+net.record = aux > 0
 import copy
 
 avg = copy.deepcopy(net).eval().requires_grad_(False)
@@ -95,18 +128,21 @@ dest = list(avg.parameters())
 
 def forward(i, ix):
     x, y, t, r, a = data[i]
-    lag, mask = aligned(timeline, t[ix])
-    xx, rr, yy = x[ix], r[ix], y[ix]
-    if i == 0 and variant != "ema":
+    lag, mask = aligned(timeline[offset:], t[ix] - offset)
+    xx, rr, yy = x[ix], r[ix] if active else None, y[ix]
+    if branch != "noshift" and i == 0 and variant != "ema":
         # Simulate a level shift after the calendar reference windows.
-        f = torch.exp((torch.rand(len(xx), 1, 1, 3, device="cuda") - 0.5) * 0.7)
-        g = torch.exp((torch.rand(len(xx), 1, 95, 1, device="cuda") - 0.5) * 0.45)
+        f = torch.exp((torch.rand(len(xx), 1, 1, C, device="cuda") - 0.5) * 0.7)
+        g = torch.exp((torch.rand(len(xx), 1, N, 1, device="cuda") - 0.5) * 0.45)
         mult = f * g
         xx = xx.clone()
-        xx[..., :3] = (xx[..., :3] + mean / sd) * mult - mean / sd
-        rr = (rr + mean / sd) * mult.transpose(1, 2) - mean / sd
+        xx[..., :C] = (xx[..., :C] + mean / sd) * mult - mean / sd
+        if active:
+            rr = (rr + mean / sd) * mult.transpose(1, 2) - mean / sd
         yy = yy * mult
-    return (net if i == 0 else avg)(xx, lag, mask, rr, a[ix]) * sd + mean, yy
+    return (net if i == 0 else avg)(
+        xx, lag, mask, rr, a[ix] if active else None
+    ) * sd + mean, yy
 
 
 def loss(p, y):
@@ -138,9 +174,11 @@ if mode == "fit":
     step = 0
     for epoch in range(1, 46):
         net.train()
-        for ix in torch.randperm(6222, device="cuda").split(64):
+        for ix in torch.randperm(6222 - offset, device="cuda").split(64):
             p, y = forward(0, ix)
             l = loss(p, y)
+            if aux:
+                l = l + aux * loss(net.base * sd + mean, y)
             if variant == "balanced":
                 e = ((p - y) / sd).masked_fill(y == 0, 0.0)
                 l = (
@@ -165,7 +203,16 @@ if mode == "fit":
             torch.save(avg.state_dict(), out / "model.pt")
         if epoch - chosen >= 12:
             break
-    info = dict(seed=seed, variant=variant, val=best, best_epoch=chosen, epochs=epoch)
+    info = dict(
+        city=city,
+        branch=branch,
+        offset=offset,
+        seed=seed,
+        variant=variant,
+        val=best,
+        best_epoch=chosen,
+        epochs=epoch,
+    )
     avg.load_state_dict(torch.load(out / "model.pt", weights_only=True))
     v = evalset(1)
     valid = data[1][1] != 0

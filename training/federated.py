@@ -4,13 +4,14 @@ import sys
 import time
 from pathlib import Path
 
-D = Path(__file__).resolve().parent
 import numpy as np
 import torch
 
-from federated_utils import fedavg, loss, prepare, seed_everything, set_cpu_num
-from pfmformer import PFMFormer
-from single import PeriodPFM, aligned
+from models.client import PeriodPFM, aligned
+from models.pfmformer import PFMFormer
+from training.federated_utils import fedavg, loss, prepare, seed_everything, set_cpu_num
+
+D = Path(__file__).resolve().parents[1]
 
 
 def shared(m):

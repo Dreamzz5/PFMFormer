@@ -1,4 +1,4 @@
-"""Timestamped, purged datasets for reviewer experiments; original NPZ files stay intact."""
+"""Load timestamped traffic windows for training and evaluation."""
 
 import hashlib
 from pathlib import Path

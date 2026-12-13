@@ -3,6 +3,7 @@
 import argparse
 import os
 from pathlib import Path
+
 import numpy as np
 
 CHANNELS = {
@@ -35,7 +36,7 @@ def main():
     parser.add_argument("city", choices=CHANNELS)
     parser.add_argument("predictions", type=Path)
     args = parser.parse_args()
-    root = Path(os.getenv("MOBILEPLUS_ROOT", Path(__file__).resolve().parent))
+    root = Path(os.getenv("MOBILEPLUS_ROOT", Path(__file__).resolve().parents[1]))
     city = args.city
     n = NODES[city]
     names = CHANNELS[city]

@@ -4,8 +4,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from periodic_forecast import SpatialBlock
-from pfmformer import DecompositionPrior
+from models.pfmformer import DecompositionPrior
+from models.spatial import SpatialBlock
 
 LAGS = (144, 288, 432, 1008)
 
@@ -32,11 +32,6 @@ def graph(history, k=20):
 class PeriodPFM(nn.Module):
     def __init__(self, node_scale, zero, variant="shift", width=96):
         super().__init__()
-        C = node_scale.shape[-1]
-        self.channels = C
-        self.path = "shift"
-        self.alpha = 1.0
-        self.record = False
         self.variant = variant
         assert variant in ("ema", "shift", "balanced")
         self.register_buffer("scale", node_scale.clamp_min(0.005))
@@ -49,16 +44,16 @@ class PeriodPFM(nn.Module):
         def mlp(i, o):
             return nn.Sequential(nn.Linear(i, width), nn.GELU(), nn.Linear(width, o))
 
-        self.current = mlp(14 * C, width)
-        self.period = mlp(26 * C, width)
-        self.score = mlp(width, C)
-        self.selfscore = nn.Linear(width, C)
+        self.current = mlp(42, width)
+        self.period = mlp(78, width)
+        self.score = mlp(width, 3)
+        self.selfscore = nn.Linear(width, 3)
         self.mix = nn.Linear(width, width, bias=False)
         self.spatial = SpatialBlock(width, 4)
         self.neighbors = SpatialBlock(width, 4)
-        self.output = nn.Sequential(nn.LayerNorm(width), nn.Linear(width, 24 * C))
-        self.prior = DecompositionPrior(C, 12, 4, 32, 2)
-        self.gate = mlp(width + 28 * C, 24 * C)
+        self.output = nn.Sequential(nn.LayerNorm(width), nn.Linear(width, 72))
+        self.prior = DecompositionPrior(3, 12, 4, 32, 2)
+        self.gate = mlp(width + 36 * 2 + 12, 72)
         nn.init.zeros_(self.gate[-1].weight)
         nn.init.constant_(self.gate[-1].bias, -2.5)
         nn.init.normal_(self.output[-1].weight, std=0.005)
@@ -66,8 +61,7 @@ class PeriodPFM(nn.Module):
 
     def forward(self, x, season, valid, mem, available):
         # x: B,12,N,5. Each lag contains 12 past and 12 continuation slots.
-        C = self.channels
-        h = x[..., :C].transpose(1, 2)
+        h = x[..., :3].transpose(1, 2)
         level = h[:, :, -4:].mean(2, keepdim=True)
         scale = (
             0.3 * self.scale[None, :, None]
@@ -75,8 +69,8 @@ class PeriodPFM(nn.Module):
         )
         norm = lambda y: ((y - level) / scale).clamp(-12, 12)
         local = norm(h)
-        slot = (x[:, -1, :, C] * 144).round().long().clamp(0, 143)
-        day = x[:, -1, :, C + 1].long().clamp(0, 6)
+        slot = (x[:, -1, :, 3] * 144).round().long().clamp(0, 143)
+        day = x[:, -1, :, 4].long().clamp(0, 6)
         cur = self.current(
             torch.cat(
                 [
@@ -117,18 +111,12 @@ class PeriodPFM(nn.Module):
         residual, gain = self.output(v).chunk(2, -1)
         seasonal = (pattern[:, :, :, 12:] * weights.unsqueeze(3)).sum(2)
         pred = (
-            residual.unflatten(-1, (12, C))
-            + gain.unflatten(-1, (12, C)).sigmoid() * seasonal
+            residual.unflatten(-1, (12, 3))
+            + gain.unflatten(-1, (12, 3)).sigmoid() * seasonal
         )
         # Keep PFM's short/decomposition prior and gated pattern-future retrieval.
-        if self.path == "base":
-            return torch.maximum(level + scale * pred, self.zero).transpose(1, 2)
-        prior = (
-            pred
-            if self.path == "mem"
-            else norm(self.prior(h, season[:, [0, 3]], valid[:, [0, 3]].float()))
-        )
-        memory = norm(mem) if mem is not None else torch.zeros_like(pred)
+        prior = norm(self.prior(h, season[:, [0, 3]], valid[:, [0, 3]].float()))
+        memory = norm(mem)
         stats = torch.cat(
             [
                 local.mean(2),
@@ -143,16 +131,6 @@ class PeriodPFM(nn.Module):
             .sigmoid()
             .chunk(2, -1)
         )
-        base = pred + gd.unflatten(-1, (12, C)) * (prior - pred)
-        if self.record:
-            self.base = torch.maximum(level + scale * base, self.zero).transpose(1, 2)
-        y = (
-            base
-            if self.path == "dec"
-            else base
-            + self.alpha
-            * gm.unflatten(-1, (12, C))
-            * available.unsqueeze(2)
-            * (memory - base)
-        )
+        base = pred + gd.unflatten(-1, (12, 3)) * (prior - pred)
+        y = base + gm.unflatten(-1, (12, 3)) * available.unsqueeze(2) * (memory - base)
         return torch.maximum(level + scale * y, self.zero).transpose(1, 2)

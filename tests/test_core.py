@@ -1,14 +1,16 @@
 """CPU checks on artificial data. No datasets or checkpoints required."""
 
 import unittest
-import torch
+
 import numpy as np
-from network import PeriodPFM, aligned
-from periodic_pfm import PeriodPFM as Trento
-from single import PeriodPFM as Client
-from pfmformer import PFMFormer
-from federated_utils import fedavg
-from score import metrics
+import torch
+
+from evaluation.score import metrics
+from models.client import PeriodPFM as Client
+from models.network import PeriodPFM, aligned
+from models.pfmformer import PFMFormer
+from models.trento import PeriodPFM as Trento
+from training.federated_utils import fedavg
 
 
 class CoreTests(unittest.TestCase):
